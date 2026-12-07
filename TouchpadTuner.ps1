@@ -200,6 +200,37 @@ try {
     $script:tfdLoadError = $_.Exception.Message
 }
 
+# 是否以管理员权限运行：管理员程序（任务管理器、部分游戏/工具）内的三指拖曳
+# 需要本程序同样是管理员权限，否则 Windows 的 UIPI 会拦截模拟的鼠标输入。
+$script:isElevated = $false
+try {
+    $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    $script:isElevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+} catch { }
+
+function Update-ModeLabel {
+    try {
+        $text = [TouchpadApi]::ModeName
+        if ($text) {
+            if ($script:isElevated) {
+                $text += ' · 管理员模式'
+                $script:TxtMode.ToolTip = '以管理员权限运行：所有程序（包括管理员程序）内都可以使用三指拖曳。'
+            } else {
+                $text += ' · 普通权限'
+                $script:TxtMode.ToolTip = '普通权限：管理员程序（如任务管理器、部分游戏/工具）内无法拖曳。以管理员身份启动即可解决。'
+            }
+        }
+        $script:TxtMode.Text = $text
+    } catch { }
+}
+
+function Open-TouchpadSettings {
+    if ($script:isElevated) {
+        try { Start-Process explorer.exe -ArgumentList 'ms-settings:devices-touchpad' | Out-Null; return } catch { }
+    }
+    Open-TouchpadSettings
+}
+
 # ---------------------------------------------------------------------
 # 单实例控制：若已有窗口，则把旧窗口带到前台后退出
 # ---------------------------------------------------------------------
@@ -216,6 +247,7 @@ if (-not $script:firstInstance) {
     } catch {
         [void][TouchpadApi]::ActivateWindow('触摸板调速器')
     }
+    try { Set-Content -LiteralPath (Join-Path $env:TEMP 'TouchpadTuner.show') -Value '1' -Force } catch { }
     exit
 }
 $script:showWindowEvent = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::AutoReset, 'Local\TouchpadTunerShowWindow')
@@ -458,7 +490,7 @@ $xaml = @'
                 Content="一键把 Windows 三指手势迁移到四指（三指→无，四指→切换应用并显示桌面）"
                 Style="{StaticResource LinkButton}" HorizontalAlignment="Left"/>
         <CheckBox x:Name="ChkAutoStart" Margin="0,8,0,0"
-                  Content="开机自动启动（后台运行，三指拖曳随时可用）"
+                  Content="开机自动启动（管理员权限，登录后台运行）"
                   FontSize="11" Foreground="#6B7280"/>
       </StackPanel>
     </Border>
@@ -576,6 +608,7 @@ $script:closing = $false
 $script:exiting = $false
 $script:exitInProgress = $false
 $script:suppressAutoStartEvent = $false
+$script:TaskName = 'TouchpadTuner'
 $script:silentBackground = $false
 $script:notifyIcon = $null
 $script:trayTfdItem = $null
@@ -811,7 +844,7 @@ function Invoke-GestureMigration {
     try {
         Add-Type -AssemblyName UIAutomationClient
         Add-Type -AssemblyName UIAutomationTypes
-        Start-Process 'ms-settings:devices-touchpad' | Out-Null
+        Open-TouchpadSettings
         $win = Wait-SettingsWindow 15
         if (-not $win) { throw "无法打开 Windows 设置窗口，请手动打开：设置 → 蓝牙和其他设备 → 触摸板" }
         Start-Sleep -Milliseconds 800
@@ -861,21 +894,83 @@ function Show-MainWindow {
     } catch { }
 }
 
+function Register-AutoStartTask {
+    if (-not $script:isElevated) { return $false }
+    try {
+        $exe = Join-Path $PSScriptRoot 'TouchpadTuner.exe'
+        $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $xml = @"
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Author>$env:USERNAME</Author>
+    <URI>\$($script:TaskName)</URI>
+  </RegistrationInfo>
+  <Principals>
+    <Principal id="Author">
+      <UserId>$sid</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <Delay>PT10S</Delay>
+    </LogonTrigger>
+  </Triggers>
+  <Actions Context="Author">
+    <Exec>
+      <Command>$exe</Command>
+      <Arguments>-Background</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"@
+        $xmlPath = Join-Path $env:TEMP 'TouchpadTuner-task.xml'
+        [System.IO.File]::WriteAllText($xmlPath, $xml, [System.Text.Encoding]::Unicode)
+        & schtasks.exe /create /tn $script:TaskName /xml $xmlPath /f 2>$null | Out-Null
+        $ok = ($LASTEXITCODE -eq 0)
+        Remove-Item -LiteralPath $xmlPath -Force -ErrorAction SilentlyContinue
+        return $ok
+    } catch { return $false }
+}
+
 function Test-AutoStart {
     try {
-        Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'TouchpadTuner' -ErrorAction Stop | Out-Null
-        return $true
+        & schtasks.exe /query /tn $script:TaskName 2>$null | Out-Null
+        return ($LASTEXITCODE -eq 0)
     } catch { return $false }
 }
 
 function Set-AutoStart([bool]$enable) {
+    $legacyRunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
     try {
-        $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
         if ($enable) {
-            $exe = Join-Path $PSScriptRoot 'TouchpadTuner.exe'
-            New-ItemProperty -Path $runKey -Name 'TouchpadTuner' -Value ('"' + $exe + '" -Background') -PropertyType String -Force | Out-Null
+            [void](Register-AutoStartTask)
+            Remove-ItemProperty -Path $legacyRunKey -Name 'TouchpadTuner' -ErrorAction SilentlyContinue
         } else {
-            Remove-ItemProperty -Path $runKey -Name 'TouchpadTuner' -ErrorAction SilentlyContinue
+            & schtasks.exe /delete /tn $script:TaskName /f 2>$null | Out-Null
+            Remove-ItemProperty -Path $legacyRunKey -Name 'TouchpadTuner' -ErrorAction SilentlyContinue
         }
     } catch { }
 }
@@ -1068,12 +1163,17 @@ $script:syncTimer.Add_Tick({
 
 $script:hintTimer.Add_Tick({
     $script:hintTimer.Stop()
-    $script:TxtMode.Text = [TouchpadApi]::ModeName
+    Update-ModeLabel
 })
 
 $script:tfdTimer.Add_Tick({
     if ($script:showWindowEvent) {
         try { if ($script:showWindowEvent.WaitOne(0)) { Show-MainWindow } } catch { }
+    }
+    $showFlag = Join-Path $env:TEMP 'TouchpadTuner.show'
+    if (Test-Path -LiteralPath $showFlag) {
+        Remove-Item -LiteralPath $showFlag -Force -ErrorAction SilentlyContinue
+        Show-MainWindow
     }
     if ($script:trayTfdItem) {
         try { $script:trayTfdItem.Checked = ($script:ChkThreeFinger.IsChecked -eq $true) } catch { }
@@ -1170,7 +1270,7 @@ $script:BtnReset.Add_Click({
 })
 
 $script:BtnSettings.Add_Click({
-    try { Start-Process 'ms-settings:devices-touchpad' } catch { }
+    try { Open-TouchpadSettings } catch { }
 })
 
 $script:BtnClose.Add_Click({
@@ -1199,7 +1299,16 @@ $script:SldDragSens.Add_ValueChanged({
 })
 
 $script:ChkAutoStart.Add_Checked({
-    if (-not $script:suppressAutoStartEvent) { Set-AutoStart $true }
+    if (-not $script:suppressAutoStartEvent) {
+        if (-not $script:isElevated) {
+            $script:suppressAutoStartEvent = $true
+            $script:ChkAutoStart.IsChecked = $false
+            $script:suppressAutoStartEvent = $false
+            Set-Status "开机自启需要管理员权限：请完全退出后，右键 TouchpadTuner.exe →「以管理员身份运行」。" $false
+            return
+        }
+        Set-AutoStart $true
+    }
 })
 
 $script:ChkAutoStart.Add_Unchecked({
@@ -1238,7 +1347,7 @@ $script:apiReady = $false
 $initSpeed = [TouchpadApi]::GetSpeed()
 if ($initSpeed -gt 0) {
     $script:apiReady = $true
-    $script:TxtMode.Text = [TouchpadApi]::ModeName
+    Update-ModeLabel
     Show-Speed $initSpeed
     Set-Status "已连接触摸板：可独立调节，鼠标速度不受影响。" $true
     $script:syncTimer.Start()
@@ -1271,10 +1380,23 @@ if ($script:tfdReady) {
 }
 Update-TfdStatus
 
+# 迁移旧版 Run 键开机自启 → 计划任务（管理员权限，登录时静默启动）
+if ($script:isElevated) {
+    $legacyRunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    $legacyValue = Get-ItemProperty -Path $legacyRunKey -Name 'TouchpadTuner' -ErrorAction SilentlyContinue
+    if ($legacyValue) {
+        try {
+            [void](Register-AutoStartTask)
+        } catch { }
+        Remove-ItemProperty -Path $legacyRunKey -Name 'TouchpadTuner' -ErrorAction SilentlyContinue
+    }
+}
+
 # 开机自启复选框
 $script:suppressAutoStartEvent = $true
 $script:ChkAutoStart.IsChecked = Test-AutoStart
 $script:suppressAutoStartEvent = $false
+$script:TaskName = 'TouchpadTuner'
 $script:silentBackground = $false
 
 Update-MouseLabel
